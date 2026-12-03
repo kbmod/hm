@@ -111,21 +111,31 @@ public static class JournalRestorer
     private static (string Key, string Name) SplitRegTarget(string target)
     {
         int bar = target.LastIndexOf('|');
+        if (bar <= 0) throw new InvalidDataException($"Invalid registry journal target: {target}.");
         return (target[..bar], target[(bar + 1)..]);
     }
 
     private static void RestoreReg(JournalEntry e)
     {
         var (key, name) = SplitRegTarget(e.Target);
-        if (e.Existed && e.ValueKind is not null && e.Data is not null)
-        {
-            var kind = Enum.Parse<RegistryValueKind>(e.ValueKind);
-            RegistryOps.Write(key, name, kind, RegValue.Deserialize(kind, e.Data));
-        }
-        else
+        if (!e.Existed)
         {
             RegistryOps.DeleteValue(key, name);
+            return;
         }
+
+        var (kind, data) = RequireRegistryBeforeState(e);
+        var valueKind = Enum.Parse<RegistryValueKind>(kind);
+        RegistryOps.Write(key, name, valueKind, RegValue.Deserialize(valueKind, data));
+    }
+
+    private static (string Kind, string Data) RequireRegistryBeforeState(JournalEntry e)
+    {
+        if (e.ValueKind is null || e.Data is null
+            || !Enum.TryParse<RegistryValueKind>(e.ValueKind, out var kind)
+            || kind == RegistryValueKind.Unknown || !Enum.IsDefined(kind))
+            throw new InvalidDataException($"Missing or unsupported original registry data for {e.Target}.");
+        return (kind.ToString(), e.Data);
     }
 
     public static string PowerTarget(Guid scheme, Guid sub, Guid setting, bool dc) =>
@@ -155,9 +165,75 @@ public static class JournalRestorer
         sb.AppendLine("# Undoes every change the app recorded. Run as administrator (also works in Safe Mode), then restart.");
         sb.AppendLine("$ErrorActionPreference = 'Continue'");
         sb.AppendLine("$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())");
-        sb.AppendLine("if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Start-Process powershell.exe -Verb RunAs -ArgumentList \"-NoProfile -ExecutionPolicy Bypass -File `\"$PSCommandPath`\"\"; exit }");
-        sb.AppendLine("function RegSet($path, $name, $type, $value) { if (-not (Test-Path -LiteralPath $path)) { New-Item -LiteralPath $path -Force | Out-Null }; New-ItemProperty -LiteralPath $path -Name $name -PropertyType $type -Value $value -Force | Out-Null; Write-Host \"restored $name\" }");
-        sb.AppendLine("function RegDel($path, $name) { Remove-ItemProperty -LiteralPath $path -Name $name -ErrorAction SilentlyContinue; Write-Host \"removed $name\" }");
+        sb.AppendLine("if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { $child = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ErrorAction Stop -ArgumentList \"-NoProfile -ExecutionPolicy Bypass -File `\"$PSCommandPath`\"\"; exit $child.ExitCode }");
+        sb.AppendLine("""
+$script:registryErrors = [System.Collections.Generic.List[string]]::new()
+
+function Open-UndoRegistryKey($path, [bool]$create) {
+    if ($path -notmatch '^Registry::(HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|HKEY_CLASSES_ROOT|HKEY_USERS)\\(.+)$') {
+        throw "Unsupported registry path: $path"
+    }
+    $subKey = $Matches[2]
+    $hive = switch ($Matches[1]) {
+        'HKEY_LOCAL_MACHINE' { [Microsoft.Win32.RegistryHive]::LocalMachine }
+        'HKEY_CURRENT_USER'  { [Microsoft.Win32.RegistryHive]::CurrentUser }
+        'HKEY_CLASSES_ROOT'  { [Microsoft.Win32.RegistryHive]::ClassesRoot }
+        'HKEY_USERS'         { [Microsoft.Win32.RegistryHive]::Users }
+    }
+    # Match the app's 64-bit view and treat the registry path literally.
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        if ($create) { return $base.CreateSubKey($subKey, $true) }
+        return $base.OpenSubKey($subKey, $true)
+    } finally { $base.Dispose() }
+}
+
+function RegSet($path, $name, [Microsoft.Win32.RegistryValueKind]$type, $value) {
+    $key = $null
+    try {
+        $key = Open-UndoRegistryKey $path $true
+        if ($null -eq $key) { throw 'Could not open the key for writing.' }
+        switch ($type) {
+            'DWord'       { $value = [int]$value }
+            'QWord'       { $value = [long]$value }
+            'Binary'      { $value = [byte[]]$value }
+            'None'        { $value = [byte[]]$value }
+            'MultiString' { $value = [string[]]$value }
+            default      { $value = [string]$value }
+        }
+        $key.SetValue($name, $value, $type)
+        if ($key.GetValueKind($name) -ne $type) { throw 'Registry type did not match after the write.' }
+        # .NET reports REG_NONE's kind but does not reliably return its raw bytes.
+        if ($type -ne [Microsoft.Win32.RegistryValueKind]::None) {
+            $actual = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if (-not [System.Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($value, $actual)) {
+                throw 'Registry value did not match after the write.'
+            }
+        }
+        Write-Host "Restored $path | $name"
+    } catch {
+        $script:registryErrors.Add("${path} | ${name}: $($_.Exception.Message)")
+    } finally {
+        if ($null -ne $key) { $key.Dispose() }
+    }
+}
+
+function RegDel($path, $name) {
+    $key = $null
+    try {
+        $key = Open-UndoRegistryKey $path $false
+        if ($null -ne $key -and $key.GetValueNames() -contains $name) {
+            $key.DeleteValue($name, $true)
+            if ($key.GetValueNames() -contains $name) { throw 'Registry value still present after deletion.' }
+        }
+        Write-Host "Absent $path | $name"
+    } catch {
+        $script:registryErrors.Add("${path} | ${name}: $($_.Exception.Message)")
+    } finally {
+        if ($null -ne $key) { $key.Dispose() }
+    }
+}
+""");
         sb.AppendLine();
 
         foreach (var e in journal.OldestPerTarget())
@@ -169,8 +245,18 @@ public static class JournalRestorer
                 {
                     var (key, name) = SplitRegTarget(e.Target);
                     string path = PowerShellBridge.Quote("Registry::" + RegistryOps.LongForm(key));
-                    if (e.Existed && e.ValueKind is not null && e.Data is not null)
-                        sb.AppendLine($"RegSet {path} {PowerShellBridge.Quote(name)} '{PsType(e.ValueKind)}' {PsValue(e.ValueKind, e.Data)}");
+                    if (e.Existed)
+                    {
+                        try
+                        {
+                            var (kind, data) = RequireRegistryBeforeState(e);
+                            sb.AppendLine($"RegSet {path} {PowerShellBridge.Quote(name)} '{kind}' {PsValue(kind, data)}");
+                        }
+                        catch (Exception ex) when (ex is InvalidDataException or FormatException or OverflowException or InvalidCastException)
+                        {
+                            sb.AppendLine($"$script:registryErrors.Add({PowerShellBridge.Quote($"Cannot restore {e.Target}: {ex.Message}")})");
+                        }
+                    }
                     else
                         sb.AppendLine($"RegDel {path} {PowerShellBridge.Quote(name)}");
                     break;
@@ -229,8 +315,18 @@ public static class JournalRestorer
             }
         }
         sb.AppendLine();
-        sb.AppendLine("Write-Host 'Done. Restart Windows to finish.'");
-        sb.AppendLine("Read-Host 'Press Enter to close'");
+        sb.AppendLine("""
+$exitCode = 0
+if ($script:registryErrors.Count -gt 0) {
+    $script:registryErrors | ForEach-Object { Write-Error -Message $_ -ErrorAction Continue }
+    Write-Host 'Registry rollback incomplete. Keep the journal and undo script for recovery.'
+    $exitCode = 1
+} else {
+    Write-Host 'Registry rollback finished. Review any other errors above before restarting Windows.'
+}
+if ([Environment]::UserInteractive) { Read-Host 'Press Enter to close' }
+exit $exitCode
+""");
         return sb.ToString();
     }
 
@@ -271,17 +367,6 @@ public static class JournalRestorer
         File.WriteAllText(tmp, text, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
         File.Move(tmp, path, overwrite: true);
     }
-
-    private static string PsType(string valueKind) => valueKind switch
-    {
-        nameof(RegistryValueKind.DWord) => "DWord",
-        nameof(RegistryValueKind.QWord) => "QWord",
-        nameof(RegistryValueKind.Binary) => "Binary",
-        nameof(RegistryValueKind.None) => "Binary",
-        nameof(RegistryValueKind.MultiString) => "MultiString",
-        nameof(RegistryValueKind.ExpandString) => "ExpandString",
-        _ => "String",
-    };
 
     private static string PsValue(string valueKind, string data) => valueKind switch
     {

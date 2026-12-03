@@ -317,6 +317,37 @@ Console.WriteLine("Journal");
     Directory.Delete(tmp, true);
 }
 
+Console.WriteLine("Affinity registry rollback safety");
+{
+    string path = Path.Combine(Path.GetTempPath(), "dpc-affinity-rollback-" + Guid.NewGuid().ToString("N"), "journal.json");
+    var j = new Journal(path);
+    const string key = @"HKCU\Software\StutterGuard.Test[Literal]";
+    j.RecordOriginal("affinity", "reg", key + "|Dword", true, "DWord", "4294967295");
+    j.RecordOriginal("affinity", "reg", key + "|Qword", true, "QWord", "18446744073709551615");
+    j.RecordOriginal("affinity", "reg", key + "|Mask", true, "Binary", "00005000");
+    j.RecordOriginal("affinity", "reg", key + "|Missing", false, null, null);
+    j.RecordOriginal("affinity", "reg", key + "|Incomplete", true, null, null);
+    j.RecordOriginal("affinity", "reg", key + "|Opaque", true, "None", "00FF");
+    var undo = JournalRestorer.BuildUndoScript(j);
+    Check("restores signed representation of original DWORD bits", undo.Contains("'Dword' 'DWord' -1"));
+    Check("restores signed representation of original QWORD bits", undo.Contains("'Qword' 'QWord' -1"));
+    Check("restores the exact binary mask", undo.Contains("'Mask' 'Binary' ([byte[]](0x00,0x00,0x50,0x00))"));
+    Check("does not convert REG_NONE to REG_BINARY", undo.Contains("'Opaque' 'None' ([byte[]](0x00,0xFF))"));
+    Check("deletes a value only when the original was missing",
+        undo.Contains(@"RegDel 'Registry::HKEY_CURRENT_USER\Software\StutterGuard.Test[Literal]' 'Missing'")
+        && !undo.Contains(@"RegDel 'Registry::HKEY_CURRENT_USER\Software\StutterGuard.Test[Literal]' 'Incomplete'"));
+    Check("generated recovery records incomplete journal entries and reports a failure",
+        undo.Contains("Cannot restore") && undo.Contains("Registry rollback incomplete")
+        && undo.Contains("exit $exitCode") && !undo.Contains("SilentlyContinue; Write-Host"));
+    Check("generated recovery verifies presence, registry kind and data",
+        undo.Contains("GetValueNames() -contains") && undo.Contains("GetValueKind($name)")
+        && undo.Contains("StructuralEqualityComparer.Equals($value, $actual)"));
+    bool refused = false;
+    try { JournalRestorer.Restore(j.OriginalsFor("affinity").Single(e => e.Target.EndsWith("|Incomplete"))); }
+    catch (InvalidDataException) { refused = true; }
+    Check("in-app recovery refuses missing original data before touching Windows registry", refused);
+}
+
 Console.WriteLine("Task XML");
 {
     foreach (var (name, xml) in new[]
@@ -1590,9 +1621,10 @@ Console.WriteLine("Wave 1 (F2.5 / F2.6 / F2.7 / F2.8 / F2.9)");
         Check("SplitJournal keeps Start and DelayedAutostart apart",
             split1.Start == 2u && split1.Delayed == 1u && split2.Start == 2u && split2.Delayed is null);
 
-        // F2.8: every registry helper in the generated script must be literal.
-        Check("generated script uses -LiteralPath everywhere it touches a path",
-            !undo.Contains("New-Item -Path ") && undo.Contains("New-Item -LiteralPath "));
+        // F2.8: the generated script must treat PnP identifiers literally and use the app's view.
+        Check("generated script opens the 64-bit registry and passes subkeys literally",
+            undo.Contains("RegistryView]::Registry64") && undo.Contains("CreateSubKey($subKey, $true)")
+                && undo.Contains("OpenSubKey($subKey, $true)"));
 
         // F2.7: long PnP keys differ only in their last component and must not collide.
         string affinity = @"HKLM\SYSTEM\CurrentControlSet\Enum\PCI\VEN_1002&DEV_7550&SUBSYS_06131043&REV_C0\6&18FCC1A5&0&00000009\Device Parameters\Interrupt Management\Affinity Policy";
